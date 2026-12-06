@@ -8,6 +8,16 @@ A custom card for home assistant that utilizes tabs to segregate individual card
 
 As the original dev kinghat did not respond to my pull request (https://github.com/kinghat/tabbed-card/pull/105) for a long time, I decided to fork and publish this as a separate card.
 
+### v0.5.0 - 2026-12-06
+
+- Jinja templates in `label`, `hide` and `disable` now update live when the entities they use change, without reloading the dashboard
+- Added the `user` template variable: the display name of the logged-in Home Assistant user, e.g. `hide: "{{ user != 'John' }}"`
+- Global `attributes` apply to every tab again; a tab's own attributes take precedence
+- A failing template no longer leaves the card empty: the error is logged in the browser console and the tab falls back to its plain value
+- Fixed `hide`, `disable` and label values ending up on the wrong tab when only some tabs used templates
+- Fixed template subscriptions to Home Assistant being left open after every evaluation
+- Requires Home Assistant 2023.9 or newer (template error reporting)
+
 ### v0.4.1 - 2026-02-26
 
 - Updated dependencies to latest versions
@@ -42,10 +52,9 @@ styles?:
 attributes?:
   label?: string
   icon?: string
-  minWidth?: boolean
   stacked?: boolean
-  hide?: boolean | string # New property
-  disable?: boolean | string # New property
+  hide?: boolean | string
+  disable?: boolean | string
 tabs:
   - card:
       type:
@@ -53,8 +62,9 @@ tabs:
     attributes?:
       label?: string
       icon?: string
-      minWidth?: boolean
       stacked?: boolean
+      hide?: boolean | string
+      disable?: boolean | string
 ```
 
 ### Example
@@ -151,14 +161,13 @@ See the full list of exposed custom properties: [`<md-tabs>` and `<md-primary-ta
 
 ### **Attributes**
 
-| Name       | Default | Description                                                     |
-| ---------- | ------- | --------------------------------------------------------------- |
-| `label`    | `""`    | Text label to display in tab. Supports Jinja templates.         |
-| `icon`     | `""`    | Home Assistant `mdi:icon` name.                                 |
-| `minWidth` | `false` | Shrinks tab as narrow as possible without causing text to wrap. |
-| `stacked`  | `false` | Stacks icon on top of label text.                               |
-| `hide`     | `false` | Completely removes the tab from the tab bar.                    |
-| `disable`  | `false` | Shows the tab but makes it non-clickable (grayed out).          |
+| Name      | Default | Description                                             |
+| --------- | ------- | ------------------------------------------------------- |
+| `label`   | `""`    | Text label to display in tab. Supports Jinja templates. |
+| `icon`    | `""`    | Home Assistant `mdi:icon` name.                         |
+| `stacked` | `false` | Stacks icon on top of label text.                       |
+| `hide`    | `false` | Completely removes the tab from the tab bar.            |
+| `disable` | `false` | Shows the tab but makes it non-clickable (grayed out).  |
 
 Global attributes:
 
