@@ -105,11 +105,6 @@ export class TabbedCard extends LitElement {
       this.selectedTabIndex = isFinite(template) ? template : 0;
     }
 
-    // Initialize arrays to track hidden and disabled states and processed labels
-    this._hiddenTabs = [];
-    this._disabledTabs = [];
-    this._processedLabels = [];
-
     const tabs = await Promise.all(
       config.tabs.map(async (tab) => {
         // Check if tab should be hidden
@@ -139,7 +134,6 @@ export class TabbedCard extends LitElement {
             hideTab = !!tab.attributes.hide;
           }
         }
-        this._hiddenTabs.push(hideTab);
 
         // Check if tab should be disabled
         let disableTab = false;
@@ -168,7 +162,6 @@ export class TabbedCard extends LitElement {
             disableTab = !!tab.attributes.disable;
           }
         }
-        this._disabledTabs.push(disableTab);
 
         // Process label if it's a Jinja template
         let processedLabel = tab?.attributes?.label || "";
@@ -189,7 +182,6 @@ export class TabbedCard extends LitElement {
             );
           }
         }
-        this._processedLabels.push(processedLabel);
 
         // Create tab (even if hidden)
         return {
@@ -197,10 +189,16 @@ export class TabbedCard extends LitElement {
           attributes: tab?.attributes,
           card: await this._createCard(tab.card),
           processedLabel: processedLabel,
+          hideTab,
+          disableTab,
         };
       }),
     );
 
+    // Build arrays after Promise.all so indices match config order and re-renders
+    this._hiddenTabs = tabs.map((t) => t.hideTab);
+    this._disabledTabs = tabs.map((t) => t.disableTab);
+    this._processedLabels = tabs.map((t) => t.processedLabel);
     this._tabs = tabs;
 
     // If the selected tab is hidden, find the first visible tab
