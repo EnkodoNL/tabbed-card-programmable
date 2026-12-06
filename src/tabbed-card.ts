@@ -17,6 +17,19 @@ import "@material/web/icon/icon.js";
 
 // Types are now imported from types.ts
 
+type Unsubscribe = () => Promise<void>;
+
+// render_template events; error events only arrive with report_errors
+type TemplateMessage =
+  | { result: string | Record<string, unknown> }
+  | { error: string; level: "ERROR" | "WARNING" };
+
+const isTemplate = (value: unknown): value is string =>
+  typeof value === "string" && (value.includes("{%") || value.includes("{{"));
+
+const parseFlag = (rendered: string): boolean =>
+  rendered.trim().toLowerCase() === "true";
+
 @customElement("tabbed-card-programmable")
 export class TabbedCard extends LitElement {
   @property({ attribute: false }) public hass!: HomeAssistant;
@@ -25,6 +38,12 @@ export class TabbedCard extends LitElement {
 
   @state() private _config!: TabbedCardConfig;
   @state() private _tabs!: TabConfig[];
+
+  // Live render_template subscriptions for tab attributes, see _subscribeLiveTemplates.
+  // Bumping the session makes results that arrive after closing them ignored.
+  private _liveTemplates: Promise<Unsubscribe>[] = [];
+  private _liveSession = 0;
+
   @property() protected _styles = {
     "--md-sys-color-primary": "var(--primary-text-color)",
     "--md-sys-color-on-surface-variant":
@@ -76,6 +95,20 @@ export class TabbedCard extends LitElement {
     this.loadCardHelpers();
   }
 
+  public connectedCallback() {
+    super.connectedCallback();
+    // Re-attached, e.g. back to a cached view: the tabs and their cards still
+    // exist, only the live templates were closed on disconnect
+    if (this._tabs?.length) {
+      this._subscribeLiveTemplates();
+    }
+  }
+
+  public disconnectedCallback() {
+    super.disconnectedCallback();
+    this._unsubscribeLiveTemplates();
+  }
+
   protected willUpdate(
     _changedProperties: PropertyValueMap<any> | Map<PropertyKey, unknown>,
   ): void {
@@ -105,84 +138,26 @@ export class TabbedCard extends LitElement {
 
     const tabs = await Promise.all(
       config.tabs.map(async (tab): Promise<TabConfig> => {
-        // Check if tab should be hidden
-        let hideTab = false;
-        if (tab.attributes?.hide !== undefined) {
-          if (typeof tab.attributes.hide === "string") {
-            // Check if it's a simple "true" or "false" string
-            if (tab.attributes.hide.toLowerCase() === "true") {
-              hideTab = true;
-            } else if (tab.attributes.hide.toLowerCase() === "false") {
-              hideTab = false;
-            } else if (
-              tab.attributes.hide.includes("{%") ||
-              tab.attributes.hide.includes("{{")
-            ) {
-              // It's a Jinja template, evaluate it
-              const hideResult = await this._renderTemplateOr(
-                tab.attributes.hide,
-                "false",
-                "hide",
-              );
-              hideTab = hideResult.toLowerCase() === "true";
-            } else {
-              // Some other string, treat as false
-              hideTab = false;
-            }
-          } else {
-            hideTab = !!tab.attributes.hide;
-          }
-        }
+        // Global attributes apply to every tab; a tab's own attributes win
+        const attributes = { ...config.attributes, ...tab.attributes };
+        const label = attributes.label || "";
 
-        // Check if tab should be disabled
-        let disableTab = false;
-        if (tab.attributes?.disable !== undefined) {
-          if (typeof tab.attributes.disable === "string") {
-            // Check if it's a simple "true" or "false" string
-            if (tab.attributes.disable.toLowerCase() === "true") {
-              disableTab = true;
-            } else if (tab.attributes.disable.toLowerCase() === "false") {
-              disableTab = false;
-            } else if (
-              tab.attributes.disable.includes("{%") ||
-              tab.attributes.disable.includes("{{")
-            ) {
-              // It's a Jinja template, evaluate it
-              const disableResult = await this._renderTemplateOr(
-                tab.attributes.disable,
-                "false",
-                "disable",
-              );
-              disableTab = disableResult.toLowerCase() === "true";
-            } else {
-              // Some other string, treat as false
-              disableTab = false;
-            }
-          } else {
-            disableTab = !!tab.attributes.disable;
-          }
-        }
-
-        // Process label if it's a Jinja template
-        let processedLabel = tab?.attributes?.label || "";
-        if (
-          typeof processedLabel === "string" &&
-          (processedLabel.includes("{%") || processedLabel.includes("{{"))
-        ) {
+        const [hideTab, disableTab, processedLabel, card] = await Promise.all([
+          this._resolveFlag(attributes.hide, "hide"),
+          this._resolveFlag(attributes.disable, "disable"),
           // On error the raw template text stays as the label
-          processedLabel = await this._renderTemplateOr(
-            processedLabel,
-            processedLabel,
-            "label",
-          );
-        }
+          isTemplate(label)
+            ? this._renderTemplateOr(label, label, "label")
+            : label,
+          this._createCard(tab.card),
+        ]);
 
         // Create tab (even if hidden)
         return {
           styles: tab?.styles,
-          attributes: tab?.attributes,
-          card: await this._createCard(tab.card),
-          processedLabel: processedLabel,
+          attributes,
+          card,
+          processedLabel,
           hideTab,
           disableTab,
         };
@@ -193,6 +168,27 @@ export class TabbedCard extends LitElement {
     // config order, so it cannot drift out of sync with the tab index the way
     // arrays pushed to from inside the async callbacks did.
     this._tabs = tabs;
+    this._ensureSelectableTab();
+    this._subscribeLiveTemplates();
+  }
+
+  /**
+   * hide/disable: a boolean, "true"/"false", or a template that renders to
+   * "true". Any other string counts as false.
+   */
+  private async _resolveFlag(value: unknown, option: string): Promise<boolean> {
+    if (isTemplate(value)) {
+      return parseFlag(await this._renderTemplateOr(value, "false", option));
+    }
+    if (typeof value === "string") {
+      return parseFlag(value);
+    }
+    return !!value;
+  }
+
+  /** Keeps the selection off hidden and disabled tabs. */
+  private _ensureSelectableTab() {
+    const tabs = this._tabs;
 
     // If the selected tab is hidden, find the first visible tab
     if (tabs[this.selectedTabIndex]?.hideTab) {
@@ -243,59 +239,60 @@ export class TabbedCard extends LitElement {
   }
 
   /**
-   * Renders a template once. render_template is a subscription that keeps
-   * pushing re-renders, so it is closed after the first result. The first
-   * result can arrive before subscribeMessage resolves with the unsubscribe
-   * function, hence the `done` flag.
+   * Opens a render_template subscription: HA sends a result now and again
+   * whenever an entity the template uses changes, until unsubscribed.
    *
-   * Rejects on a syntax error (HA answers the subscribe with an error) and on
-   * a render error. The latter needs report_errors (HA 2023.9+): without it HA
-   * sends nothing, which would leave both the promise and the subscription open.
+   * HA's template context has no `user`; like HA's own markdown card, the
+   * logged-in user's name is passed in as a variable. report_errors
+   * (HA 2023.9+) makes HA report render errors, syntax errors included, as
+   * ERROR events: without it a failing render sends nothing at all. The
+   * returned promise rejects when HA refuses the subscription itself.
    */
-  async evaluateJinjaTemplate(
-    hass: HomeAssistant,
+  private _subscribeTemplate(
     template: string,
-  ): Promise<string> {
+    onResult: (rendered: string) => void,
+    onError: (error: Error) => void,
+  ): Promise<Unsubscribe> {
+    return this.hass.connection.subscribeMessage(
+      (msg: TemplateMessage) => {
+        if (!("error" in msg)) {
+          onResult(String(msg.result));
+        } else if (msg.level === "ERROR") {
+          onError(new Error(msg.error));
+        }
+        // WARNING (e.g. undefined variable): rendering goes on, a result follows
+      },
+      {
+        type: "render_template",
+        template,
+        variables: { user: this.hass.user?.name },
+        report_errors: true,
+      },
+    );
+  }
+
+  /**
+   * Renders a template once: the subscription is closed after the first
+   * result or error. That can arrive before the subscribe promise resolves,
+   * so the unsubscribe waits for it.
+   */
+  private _renderTemplateOnce(template: string): Promise<string> {
     return new Promise((resolve, reject) => {
       let done = false;
-      let unsubscribe: (() => Promise<void>) | undefined;
-
-      const close = () => {
+      const settle = (finish: () => void) => {
+        if (done) return;
+        done = true;
+        finish();
         // Failure to unsubscribe (e.g. connection already gone) is not actionable
-        unsubscribe?.().catch(() => undefined);
+        subscription.then((unsub) => unsub()).catch(() => undefined);
       };
 
-      hass.connection
-        .subscribeMessage(
-          (
-            msg:
-              | { result: string | Record<string, unknown> }
-              | { error: string; level: "ERROR" | "WARNING" },
-          ) => {
-            if (done) return;
-            if ("error" in msg) {
-              // WARNING (e.g. undefined variable): rendering goes on, a result follows
-              if (msg.level !== "ERROR") return;
-              done = true;
-              reject(new Error(msg.error));
-              close();
-              return;
-            }
-            done = true;
-            resolve(String(msg.result));
-            close();
-          },
-          {
-            type: "render_template",
-            template: template,
-            report_errors: true,
-          },
-        )
-        .then((unsub: () => Promise<void>) => {
-          unsubscribe = unsub;
-          if (done) close();
-        })
-        .catch(reject);
+      const subscription = this._subscribeTemplate(
+        template,
+        (rendered) => settle(() => resolve(rendered)),
+        (error) => settle(() => reject(error)),
+      );
+      subscription.catch(reject);
     });
   }
 
@@ -309,13 +306,99 @@ export class TabbedCard extends LitElement {
     option: string,
   ): Promise<string> {
     try {
-      return await this.evaluateJinjaTemplate(this.hass, template);
+      return await this._renderTemplateOnce(template);
     } catch (error) {
       console.error(
         `[tabbed-card-programmable] Error evaluating ${option} template, using "${fallback}": ${error}`,
       );
       return fallback;
     }
+  }
+
+  /**
+   * Keeps template attributes (hide, disable, label) in step with HA state.
+   * Runs after the build and on re-attach; disconnectedCallback closes it, so
+   * a card in a cached view or a removed card holds no subscriptions. The
+   * build already rendered each template once, so the first live result
+   * normally changes nothing.
+   */
+  private _subscribeLiveTemplates() {
+    this._unsubscribeLiveTemplates();
+    if (!this.isConnected || !this.hass || !this._tabs?.length) {
+      return;
+    }
+
+    this._tabs.forEach((tab, index) => {
+      const { hide, disable, label } = tab.attributes ?? {};
+      this._watchTemplate(hide, "hide", (rendered) =>
+        this._updateTab(index, { hideTab: parseFlag(rendered) }),
+      );
+      this._watchTemplate(disable, "disable", (rendered) =>
+        this._updateTab(index, { disableTab: parseFlag(rendered) }),
+      );
+      this._watchTemplate(label, "label", (rendered) =>
+        this._updateTab(index, { processedLabel: rendered }),
+      );
+    });
+  }
+
+  private _watchTemplate(
+    value: unknown,
+    option: string,
+    onResult: (rendered: string) => void,
+  ) {
+    if (!isTemplate(value)) {
+      return;
+    }
+
+    const session = this._liveSession;
+    const isCurrent = () => session === this._liveSession;
+    // HA can report one failed render twice (log and result), so only log a
+    // failure that differs from the previous one
+    let lastError: string | undefined;
+
+    const subscription = this._subscribeTemplate(
+      value,
+      (rendered) => {
+        if (!isCurrent()) return;
+        lastError = undefined;
+        onResult(rendered);
+      },
+      (error) => {
+        if (!isCurrent() || error.message === lastError) return;
+        lastError = error.message;
+        console.error(
+          `[tabbed-card-programmable] Error updating ${option} template, keeping the last value: ${error}`,
+        );
+      },
+    );
+    // A refused subscription was already reported when the tabs were built
+    subscription.catch(() => undefined);
+    this._liveTemplates.push(subscription);
+  }
+
+  private _unsubscribeLiveTemplates() {
+    this._liveSession++;
+    for (const subscription of this._liveTemplates) {
+      subscription.then((unsub) => unsub()).catch(() => undefined);
+    }
+    this._liveTemplates = [];
+  }
+
+  private _updateTab(index: number, patch: Partial<TabConfig>) {
+    const tab = this._tabs[index];
+    const changed = (Object.keys(patch) as (keyof TabConfig)[]).some(
+      (key) => tab?.[key] !== patch[key],
+    );
+    if (!tab || !changed) {
+      return;
+    }
+
+    // A new array and tab object, so Lit sees the change
+    this._tabs = this._tabs.map((t, i) =>
+      i === index ? { ...t, ...patch } : t,
+    );
+    this._ensureSelectableTab();
   }
 
   private _onTabChange(ev: Event) {
@@ -411,11 +494,7 @@ export class TabbedCard extends LitElement {
                     icon="${tab?.attributes?.icon}"
                   ></ha-icon>`
                 : html``}
-              <span
-                >${tab?.processedLabel ||
-                tab?.attributes?.label ||
-                nothing}</span
-              >
+              <span>${tab?.processedLabel || nothing}</span>
             </md-primary-tab>
           `,
         )}

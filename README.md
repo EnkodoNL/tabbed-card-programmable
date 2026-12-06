@@ -106,9 +106,9 @@ You can apply global and per tab configuration to your card. Global configuratio
 
 ### **Options**
 
-| Property          | Default | Description                                               |
-| ----------------- | ------- | --------------------------------------------------------- |
-| `defaultTabIndex` | `0`     | tab to display on first render (0 based, jinja supported) |
+| Property          | Default | Description                                                               |
+| ----------------- | ------- | ------------------------------------------------------------------------- |
+| `defaultTabIndex` | `0`     | tab to display on first render (0 based, jinja supported, evaluated once) |
 
 ```yaml
 type: custom:tabbed-card-programmable
@@ -228,6 +228,26 @@ tabs:
 ![Local Attributes](assets/local-attributes.png)
 
 ## Dynamic Tab Features
+
+Jinja templates in `label`, `hide` and `disable` are live: the tab updates whenever an entity the template uses changes, without reloading the dashboard. A failing template is logged in the browser console. On the first render the tab then shows the template text as label and is neither hidden nor disabled; a later failure keeps the last value.
+
+### Template variables
+
+| Variable | Description                                       |
+| -------- | ------------------------------------------------- |
+| `user`   | Display name of the logged-in Home Assistant user |
+
+```yaml
+type: custom:tabbed-card-programmable
+tabs:
+  - attributes:
+      label: "Hi {{ user }}"
+      hide: "{{ user != 'John' }}" # only John sees this tab
+    card:
+      type: entities
+      entities:
+        - light.office
+```
 
 ### Hide and Disable Tabs
 
