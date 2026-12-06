@@ -50,5 +50,8 @@ export interface TabConfig {
     [key: string]: any;
   };
   card: LovelaceCardConfig;
+  // Runtime state, resolved from attributes (incl. Jinja templates) in _createTabs
   processedLabel?: string;
+  hideTab?: boolean;
+  disableTab?: boolean;
 }

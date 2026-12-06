@@ -25,9 +25,6 @@ export class TabbedCard extends LitElement {
 
   @state() private _config!: TabbedCardConfig;
   @state() private _tabs!: TabConfig[];
-  @state() private _hiddenTabs: boolean[] = [];
-  @state() private _disabledTabs: boolean[] = [];
-  @state() private _processedLabels: string[] = [];
   @property() protected _styles = {
     "--md-sys-color-primary": "var(--primary-text-color)",
     "--md-sys-color-on-surface-variant":
@@ -95,9 +92,10 @@ export class TabbedCard extends LitElement {
     if (typeof template === "undefined") {
       this.selectedTabIndex = 0;
     } else if (typeof template === "string") {
-      const result = await this.evaluateJinjaTemplate(
-        this.hass,
+      const result = await this._renderTemplateOr(
         template || "0",
+        "0",
+        "defaultTabIndex",
       );
       // Try to parse the result as a number, if it fails, default to 0 (first tab)
       this.selectedTabIndex = parseInt(result) || 0;
@@ -106,7 +104,7 @@ export class TabbedCard extends LitElement {
     }
 
     const tabs = await Promise.all(
-      config.tabs.map(async (tab) => {
+      config.tabs.map(async (tab): Promise<TabConfig> => {
         // Check if tab should be hidden
         let hideTab = false;
         if (tab.attributes?.hide !== undefined) {
@@ -121,9 +119,10 @@ export class TabbedCard extends LitElement {
               tab.attributes.hide.includes("{{")
             ) {
               // It's a Jinja template, evaluate it
-              const hideResult = await this.evaluateJinjaTemplate(
-                this.hass,
+              const hideResult = await this._renderTemplateOr(
                 tab.attributes.hide,
+                "false",
+                "hide",
               );
               hideTab = hideResult.toLowerCase() === "true";
             } else {
@@ -149,9 +148,10 @@ export class TabbedCard extends LitElement {
               tab.attributes.disable.includes("{{")
             ) {
               // It's a Jinja template, evaluate it
-              const disableResult = await this.evaluateJinjaTemplate(
-                this.hass,
+              const disableResult = await this._renderTemplateOr(
                 tab.attributes.disable,
+                "false",
+                "disable",
               );
               disableTab = disableResult.toLowerCase() === "true";
             } else {
@@ -166,21 +166,15 @@ export class TabbedCard extends LitElement {
         // Process label if it's a Jinja template
         let processedLabel = tab?.attributes?.label || "";
         if (
-          (typeof processedLabel === "string" &&
-            processedLabel.includes("{%")) ||
-          processedLabel.includes("{{")
+          typeof processedLabel === "string" &&
+          (processedLabel.includes("{%") || processedLabel.includes("{{"))
         ) {
-          try {
-            // Evaluate Jinja template
-            processedLabel = await this.evaluateJinjaTemplate(
-              this.hass,
-              processedLabel,
-            );
-          } catch (error) {
-            console.error(
-              `[tabbed-card-programmable] Error evaluating label template: ${error}`,
-            );
-          }
+          // On error the raw template text stays as the label
+          processedLabel = await this._renderTemplateOr(
+            processedLabel,
+            processedLabel,
+            "label",
+          );
         }
 
         // Create tab (even if hidden)
@@ -195,27 +189,26 @@ export class TabbedCard extends LitElement {
       }),
     );
 
-    // Build arrays after Promise.all so indices match config order and re-renders
-    this._hiddenTabs = tabs.map((t) => t.hideTab);
-    this._disabledTabs = tabs.map((t) => t.disableTab);
-    this._processedLabels = tabs.map((t) => t.processedLabel);
+    // Hide/disable/label state lives on each tab object. Promise.all keeps
+    // config order, so it cannot drift out of sync with the tab index the way
+    // arrays pushed to from inside the async callbacks did.
     this._tabs = tabs;
 
     // If the selected tab is hidden, find the first visible tab
-    if (this._hiddenTabs[this.selectedTabIndex]) {
-      const visibleTabIndex = this._hiddenTabs.findIndex((hidden) => !hidden);
+    if (tabs[this.selectedTabIndex]?.hideTab) {
+      const visibleTabIndex = tabs.findIndex((tab) => !tab.hideTab);
       if (visibleTabIndex >= 0) {
         this.selectedTabIndex = visibleTabIndex;
       }
     }
 
     // If the selected tab is disabled, find the first non-disabled and visible tab
-    if (this._disabledTabs[this.selectedTabIndex]) {
-      for (let i = 0; i < this._tabs.length; i++) {
-        if (!this._hiddenTabs[i] && !this._disabledTabs[i]) {
-          this.selectedTabIndex = i;
-          break;
-        }
+    if (tabs[this.selectedTabIndex]?.disableTab) {
+      const selectableTabIndex = tabs.findIndex(
+        (tab) => !tab.hideTab && !tab.disableTab,
+      );
+      if (selectableTabIndex >= 0) {
+        this.selectedTabIndex = selectableTabIndex;
       }
     }
   }
@@ -249,20 +242,80 @@ export class TabbedCard extends LitElement {
     // this._tabs.splice(this._tabs.indexOf(cardElement), 1, newCardElement);
   }
 
+  /**
+   * Renders a template once. render_template is a subscription that keeps
+   * pushing re-renders, so it is closed after the first result. The first
+   * result can arrive before subscribeMessage resolves with the unsubscribe
+   * function, hence the `done` flag.
+   *
+   * Rejects on a syntax error (HA answers the subscribe with an error) and on
+   * a render error. The latter needs report_errors (HA 2023.9+): without it HA
+   * sends nothing, which would leave both the promise and the subscription open.
+   */
   async evaluateJinjaTemplate(
     hass: HomeAssistant,
     template: string,
-  ): Promise<any> {
-    return new Promise((resolve) => {
-      hass.connection.subscribeMessage(
-        (msg: { result: string | Record<string, unknown> }) =>
-          resolve(msg.result.toString()),
-        {
-          type: "render_template",
-          template: template,
-        },
-      );
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let unsubscribe: (() => Promise<void>) | undefined;
+
+      const close = () => {
+        // Failure to unsubscribe (e.g. connection already gone) is not actionable
+        unsubscribe?.().catch(() => undefined);
+      };
+
+      hass.connection
+        .subscribeMessage(
+          (
+            msg:
+              | { result: string | Record<string, unknown> }
+              | { error: string; level: "ERROR" | "WARNING" },
+          ) => {
+            if (done) return;
+            if ("error" in msg) {
+              // WARNING (e.g. undefined variable): rendering goes on, a result follows
+              if (msg.level !== "ERROR") return;
+              done = true;
+              reject(new Error(msg.error));
+              close();
+              return;
+            }
+            done = true;
+            resolve(String(msg.result));
+            close();
+          },
+          {
+            type: "render_template",
+            template: template,
+            report_errors: true,
+          },
+        )
+        .then((unsub: () => Promise<void>) => {
+          unsubscribe = unsub;
+          if (done) close();
+        })
+        .catch(reject);
     });
+  }
+
+  /**
+   * One broken template must not take the whole card down: log it and carry on
+   * with the fallback (the value the option has when it is not set).
+   */
+  private async _renderTemplateOr(
+    template: string,
+    fallback: string,
+    option: string,
+  ): Promise<string> {
+    try {
+      return await this.evaluateJinjaTemplate(this.hass, template);
+    } catch (error) {
+      console.error(
+        `[tabbed-card-programmable] Error evaluating ${option} template, using "${fallback}": ${error}`,
+      );
+      return fallback;
+    }
   }
 
   private _onTabChange(ev: Event) {
@@ -272,7 +325,7 @@ export class TabbedCard extends LitElement {
     // Convert visible index to original index
     const visibleTabs = this._tabs
       .map((tab, index) => ({ tab, index }))
-      .filter(({ index }) => !this._hiddenTabs[index]);
+      .filter(({ tab }) => !tab.hideTab);
 
     const newOriginalIndex = visibleTabs[newVisibleIndex]?.index;
 
@@ -280,7 +333,7 @@ export class TabbedCard extends LitElement {
       return;
     }
 
-    if (this._disabledTabs[newOriginalIndex]) {
+    if (this._tabs[newOriginalIndex].disableTab) {
       // If the new tab is disabled, do not change the selected tab
       // Find the index of the currently selected tab in the visible tabs array
       const currentVisibleIndex = visibleTabs.findIndex(
@@ -314,7 +367,7 @@ export class TabbedCard extends LitElement {
     // Filter visible tabs for rendering, but maintain original indices
     const visibleTabs = this._tabs
       .map((tab, index) => ({ tab, index }))
-      .filter(({ index }) => !this._hiddenTabs[index]);
+      .filter(({ tab }) => !tab.hideTab);
 
     // If no visible tabs, return empty
     if (visibleTabs.length === 0) {
@@ -333,13 +386,13 @@ export class TabbedCard extends LitElement {
         .activeTabIndex=${activeVisibleIndex >= 0 ? activeVisibleIndex : 0}
       >
         ${visibleTabs.map(
-          ({ tab, index }) => html`
+          ({ tab }) => html`
             <md-primary-tab
               style=${ifDefined(
                 styleMap({
                   ...(tab?.styles || {}),
                   // Add styling for disabled tabs
-                  ...(this._disabledTabs[index]
+                  ...(tab.disableTab
                     ? {
                         opacity: "0.5",
                         cursor: "not-allowed",
@@ -349,7 +402,7 @@ export class TabbedCard extends LitElement {
                     : {}),
                 }),
               )}
-              ?disabled=${this._disabledTabs[index]}
+              ?disabled=${!!tab.disableTab}
               ?inline-icon=${!tab?.attributes?.stacked}
             >
               ${tab?.attributes?.icon
